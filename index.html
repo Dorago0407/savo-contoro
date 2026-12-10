@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
-<title>アーム コントローラ</title>
+<title>アーム コントローラ (Bluetooth)</title>
 <style>
   *{box-sizing:border-box}
   body{font-family:sans-serif;margin:0;padding:20px;background:#111827;color:#f9fafb;text-align:center}
@@ -12,80 +12,107 @@
   .angle{color:#9ca3af}
   .big-btn{display:block;width:100%;border:0;border-radius:16px;color:#fff;
            font-size:30px;font-weight:bold;padding:34px 10px;margin:12px 0}
-  .big-btn:active{transform:scale(0.98);opacity:.85}
+  .big-btn:disabled{background:#4b5563;color:#9ca3af}
+  #connectBtn{background:#2563eb;font-size:24px;padding:22px 10px}
   #openBtn{background:#059669}
   #closeBtn{background:#dc2626}
   input[type=range]{width:100%;height:44px;accent-color:#3b82f6}
-  input[type=text]{width:100%;padding:12px;font-size:16px;border-radius:10px;
-           border:1px solid #374151;background:#111827;color:#fff;text-align:center}
   .msg{font-size:13px;color:#fbbf24;min-height:18px}
 </style>
 </head>
 <body>
   <h1>アーム コントローラ</h1>
+  <div class="msg" id="unsupported"></div>
 
   <div class="card">
-    <div class="state" id="state">―</div>
+    <button class="big-btn" id="connectBtn">接続する</button>
+    <div class="state" id="state">未接続</div>
     <div class="angle">現在の角度: <span id="angle">-</span>°</div>
     <div class="msg" id="msg"></div>
   </div>
 
   <div class="card">
-    <button class="big-btn" id="openBtn">開ける</button>
-    <button class="big-btn" id="closeBtn">閉める</button>
+    <button class="big-btn" id="openBtn" disabled>開ける</button>
+    <button class="big-btn" id="closeBtn" disabled>閉める</button>
   </div>
 
   <div class="card">
     <label>微調整（0〜180°）</label>
-    <input type="range" id="slider" min="0" max="180" value="90">
-  </div>
-
-  <div class="card">
-    <label>ESP32 のアドレス</label>
-    <input type="text" id="ip" value="192.168.4.1">
+    <input type="range" id="slider" min="0" max="180" value="90" disabled>
   </div>
 
 <script>
-  const ipEl=document.getElementById('ip');
+  const SERVICE_UUID='4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+  const CHAR_UUID='beb5483e-36e1-4688-b7f5-ea07361b26a8';
+  const DEVICE_NAME='ESP32-MG90S-Arm';
+
+  const connectBtn=document.getElementById('connectBtn');
+  const openBtn=document.getElementById('openBtn');
+  const closeBtn=document.getElementById('closeBtn');
+  const slider=document.getElementById('slider');
   const stateEl=document.getElementById('state');
   const angleEl=document.getElementById('angle');
   const msgEl=document.getElementById('msg');
-  const slider=document.getElementById('slider');
-  ipEl.value=localStorage.getItem('esp_ip')||'192.168.4.1';
-  ipEl.addEventListener('change',()=>localStorage.setItem('esp_ip',ipEl.value.trim()));
-  function base(){ return 'http://'+ipEl.value.trim(); }
+  let device=null, characteristic=null;
 
-  async function call(path){
-    msgEl.textContent='';
-    try{
-      const r=await fetch(base()+path,{cache:'no-store'});
-      if(!r.ok) throw 0;
-      refresh();
-    }catch(e){
-      msgEl.textContent='つながりません。Wi-Fi「ESP32-MG90S」に接続していますか？';
-    }
+  if(!navigator.bluetooth){
+    document.getElementById('unsupported').textContent=
+      'このブラウザは Web Bluetooth に対応していません。Android の Chrome で開いてください（iPhone は非対応です）。';
+    connectBtn.disabled=true;
   }
 
-  // ★ ボタンを押すと動く
-  document.getElementById('openBtn').addEventListener('click',()=>call('/open'));
-  document.getElementById('closeBtn').addEventListener('click',()=>call('/close'));
+  function setConnected(on){
+    openBtn.disabled=closeBtn.disabled=slider.disabled=!on;
+    connectBtn.textContent=on?'接続中（タップで切断）':'接続する';
+    if(!on) stateEl.textContent='未接続';
+  }
+
+  // ★ 接続ボタン：デバイス選択画面が出る
+  connectBtn.addEventListener('click', async ()=>{
+    if(device && device.gatt.connected){ device.gatt.disconnect(); return; }
+    msgEl.textContent='';
+    try{
+      device=await navigator.bluetooth.requestDevice({
+        filters:[{name:DEVICE_NAME}],
+        optionalServices:[SERVICE_UUID]
+      });
+      device.addEventListener('gattserverdisconnected',()=>{
+        characteristic=null; setConnected(false); msgEl.textContent='切断されました';
+      });
+      stateEl.textContent='接続しています…';
+      const server=await device.gatt.connect();
+      const service=await server.getPrimaryService(SERVICE_UUID);
+      characteristic=await service.getCharacteristic(CHAR_UUID);
+      await characteristic.startNotifications();
+      characteristic.addEventListener('characteristicvaluechanged',e=>{
+        const [angle,state]=new TextDecoder().decode(e.target.value).split(':');
+        angleEl.textContent=angle; slider.value=angle;
+        stateEl.textContent= state==='open'?'開いています':
+                             state==='close'?'閉まっています':
+                             state==='moving'?'動いています…':'止まっています';
+      });
+      setConnected(true); stateEl.textContent='接続しました';
+    }catch(e){
+      setConnected(false);
+      if(e.name!=='NotFoundError') msgEl.textContent='接続できませんでした: '+e.message;
+    }
+  });
+
+  async function send(cmd){
+    if(!characteristic) return;
+    try{ await characteristic.writeValue(new TextEncoder().encode(cmd)); }
+    catch(e){ msgEl.textContent='送信できませんでした: '+e.message; }
+  }
+
+  // ★ 開ける / 閉める
+  openBtn.addEventListener('click',()=>send('OPEN'));
+  closeBtn.addEventListener('click',()=>send('CLOSE'));
 
   let timer=null;
   slider.addEventListener('input',e=>{
     clearTimeout(timer);
-    timer=setTimeout(()=>call('/set?angle='+e.target.value),40);
+    timer=setTimeout(()=>send('A'+e.target.value),40);
   });
-
-  async function refresh(){
-    try{
-      const j=await (await fetch(base()+'/status',{cache:'no-store'})).json();
-      angleEl.textContent=j.angle; slider.value=j.angle;
-      stateEl.textContent = j.state==='open'?'開いています':
-                            j.state==='close'?'閉まっています':
-                            j.state==='moving'?'動いています…':'止まっています';
-    }catch(e){ stateEl.textContent='未接続'; }
-  }
-  refresh(); setInterval(refresh,500);
 </script>
 </body>
 </html>
